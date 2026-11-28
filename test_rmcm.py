@@ -1,11 +1,13 @@
 import contextlib
 import io
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 import unittest.mock
 
-from rmcm import main, remove_comments_and_docstrings
+from rmcm import clean_source, main, remove_comments_and_docstrings
 
 
 class DocstringRemovalTests(unittest.TestCase):
@@ -101,6 +103,81 @@ def function():
             remove_comments_and_docstrings("def (:\n")
 
 
+class OtherLanguageTests(unittest.TestCase):
+    def test_c_removes_both_comment_forms_and_preserves_string_markers(self):
+        source = 'char *url = "https://example.test/a/*b*/"; // line\nint x; /* block\ncomment */\n'
+        cleaned = clean_source(source, "c")
+        self.assertIn('"https://example.test/a/*b*/"', cleaned)
+        self.assertNotIn("line", cleaned)
+        self.assertNotIn("block", cleaned)
+        self.assertEqual(cleaned.count("\n"), source.count("\n"))
+
+    def test_css_removes_block_comments_and_preserves_string_markers(self):
+        source = 'a { content: "/* keep */"; /* remove */ color: red; }\n'
+        cleaned = clean_source(source, "css")
+        self.assertIn('"/* keep */"', cleaned)
+        self.assertNotIn("remove", cleaned)
+        self.assertIn("color: red", cleaned)
+
+    def test_rust_removes_line_and_nested_block_comments(self):
+        source = (
+            "fn main() { // line comment\n"
+            "    let value = 1; /* outer /* nested */ outer tail */\n"
+            "}\n"
+        )
+        cleaned = clean_source(source, "rust")
+        self.assertNotIn("line comment", cleaned)
+        self.assertNotIn("nested", cleaned)
+        self.assertNotIn("outer tail", cleaned)
+        self.assertEqual(cleaned.count("\n"), source.count("\n"))
+
+    def test_rust_preserves_raw_strings_characters_and_lifetimes(self):
+        source = (
+            'fn borrow<\'a>(value: &\'a str) -> &\'a str {\n'
+            '    let text = r###"// keep /* keep */ "## keep"###; // remove\n'
+            "    let byte_text = br#\"/* byte raw */ // preserved\"#;\n"
+            "    let slash = '/';\n"
+            '    let escaped = "quote: \\\" // still a string";\n'
+            "    value /* strip */\n"
+            "}\n"
+        )
+        cleaned = clean_source(source, "rust")
+        self.assertIn("r###\"// keep /* keep */ \"## keep\"###", cleaned)
+        self.assertIn('br#"/* byte raw */ // preserved"#', cleaned)
+        self.assertIn("let slash = '/';", cleaned)
+        self.assertIn("'a", cleaned)
+        self.assertIn('// still a string', cleaned)
+        self.assertNotIn("remove", cleaned)
+        self.assertNotIn("strip", cleaned)
+
+    def test_rust_cleaned_output_compiles_when_rustc_is_available(self):
+        rustc = shutil.which("rustc")
+        if rustc is None:
+            self.skipTest("rustc is not installed")
+        source = (
+            "pub fn get<'a>(value: &'a str) -> &'a str {\n"
+            '    let raw = r##"/* preserved */ // preserved"##; // remove\n'
+            "    let byte = br#\"// preserved\"#;\n"
+            "    let ch = '/';\n"
+            "    let _ = (raw, byte, ch);\n"
+            "    value /* outer /* nested */ comment */\n"
+            "}\n"
+        )
+        cleaned = clean_source(source, "rust")
+        with tempfile.TemporaryDirectory() as directory:
+            for index, text in enumerate((source, cleaned)):
+                source_path = os.path.join(directory, f"source_{index}.rs")
+                output_path = os.path.join(directory, f"source_{index}.rmeta")
+                with open(source_path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                result = subprocess.run(
+                    [rustc, "--edition=2021", "--crate-type=lib", "--emit=metadata", "-o", output_path, source_path],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+
 class CliTests(unittest.TestCase):
     def test_print_has_no_extra_blank_line(self):
         with tempfile.NamedTemporaryFile(
@@ -134,6 +211,132 @@ class CliTests(unittest.TestCase):
         self.assertIn("--output OUTPUT", buf.getvalue())
         self.assertIn("--overwrite", buf.getvalue())
         self.assertIn("--print", buf.getvalue())
+        self.assertIn("--all", buf.getvalue())
+        self.assertIn("--python", buf.getvalue())
+        self.assertIn("-c", buf.getvalue())
+        self.assertIn("--css", buf.getvalue())
+        self.assertIn("--rust", buf.getvalue())
+
+    def test_all_recursively_cleans_supported_files_in_place(self):
+        with tempfile.TemporaryDirectory() as directory:
+            nested = os.path.join(directory, "pkg", "nested")
+            hidden = os.path.join(directory, ".hidden")
+            os.makedirs(nested)
+            os.makedirs(hidden)
+            files = {
+                os.path.join(directory, "top.py"): ("# remove\nx = 1\n", "x = 1"),
+                os.path.join(nested, "lib.c"): ("int v; // remove\n", "int v;"),
+                os.path.join(nested, "style.css"): (
+                    "a { /* remove */ color: red; }\n",
+                    "color: red",
+                ),
+                os.path.join(nested, "main.rs"): ("fn main() {} // remove\n", "fn main() {}"),
+            }
+            for path, (text, _) in files.items():
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+            untouched = os.path.join(directory, "notes.txt")
+            with open(untouched, "w", encoding="utf-8") as f:
+                f.write("# keep\n")
+            hidden_file = os.path.join(hidden, "skip.py")
+            with open(hidden_file, "w", encoding="utf-8") as f:
+                f.write("# keep\nx = 1\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = main(["-a", directory])
+            self.assertEqual(code, 0)
+            for path, (_, expected) in files.items():
+                with open(path, encoding="utf-8") as f:
+                    cleaned = f.read()
+                self.assertIn(expected, cleaned)
+                self.assertNotIn("remove", cleaned)
+            with open(untouched, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "# keep\n")
+            with open(hidden_file, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "# keep\nx = 1\n")
+
+    def test_all_defaults_to_current_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "input.py")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("# remove\nx = 1\n")
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = main(["-a"])
+            finally:
+                os.chdir(previous)
+            self.assertEqual(code, 0)
+            with open(path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "x = 1\n")
+
+    def test_all_reports_failures_and_keeps_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            good = os.path.join(directory, "good.py")
+            bad = os.path.join(directory, "bad.py")
+            with open(good, "w", encoding="utf-8") as f:
+                f.write("# remove\nx = 1\n")
+            with open(bad, "w", encoding="utf-8") as f:
+                f.write("def (: # broken\n")
+            errors = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+                errors
+            ):
+                code = main(["-a", directory])
+            self.assertEqual(code, 1)
+            self.assertIn("bad.py", errors.getvalue())
+            with open(bad, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "def (: # broken\n")
+            with open(good, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "x = 1\n")
+
+    def test_all_rejects_print_and_output_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for extra in (["-p"], ["-O"], ["-o", os.path.join(directory, "out")]):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(
+                    SystemExit
+                ) as result:
+                    main(["-a", directory] + extra)
+                self.assertEqual(result.exception.code, 2)
+
+    def test_c_cli_selector_writes_cleaned_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = os.path.join(directory, "input.c")
+            output_path = os.path.join(directory, "output.c")
+            with open(source_path, "w", encoding="utf-8") as f:
+                f.write("int value = 1; // remove\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = main(["-c", "-i", source_path, "-o", output_path])
+            self.assertEqual(code, 0)
+            with open(output_path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "int value = 1;          \n")
+
+    def test_rust_cli_selector_writes_cleaned_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = os.path.join(directory, "input.rs")
+            output_path = os.path.join(directory, "output.rs")
+            with open(source_path, "w", encoding="utf-8") as f:
+                f.write('fn main() { let s = r#"/* keep */"#; // remove\n}\n')
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = main(["--rust", "-i", source_path, "-o", output_path])
+            self.assertEqual(code, 0)
+            with open(output_path, encoding="utf-8") as f:
+                cleaned = f.read()
+            self.assertIn('r#"/* keep */"#', cleaned)
+            self.assertNotIn("remove", cleaned)
+
+    def test_python_selector_and_implicit_default(self):
+        for selector in ([], ["--python"], ["--lang", "python"]):
+            with tempfile.TemporaryDirectory() as directory:
+                source_path = os.path.join(directory, "input.py")
+                output_path = os.path.join(directory, "output.py")
+                with open(source_path, "w", encoding="utf-8") as f:
+                    f.write("# remove\nx = 1\n")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    code = main(selector + ["-i", source_path, "-o", output_path])
+                self.assertEqual(code, 0)
+                with open(output_path, encoding="utf-8") as f:
+                    self.assertEqual(f.read(), "x = 1\n")
 
 
 if __name__ == "__main__":

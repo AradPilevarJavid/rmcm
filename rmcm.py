@@ -11,6 +11,17 @@ import tokenize
 
 CODING_COOKIE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*[-_.a-zA-Z0-9]+")
 
+LANGUAGE_BY_EXTENSION = {
+    ".py": "python",
+    ".pyw": "python",
+    ".c": "c",
+    ".h": "c",
+    ".css": "css",
+    ".rs": "rust",
+}
+
+SKIP_DIRECTORIES = {"__pycache__", "node_modules"}
+
 STRUCTURAL_TOKENS = {
     tokenize.NEWLINE,
     tokenize.NL,
@@ -163,6 +174,210 @@ def remove_comments_and_docstrings(source):
     return "\n".join(result_lines).strip("\n") + "\n"
 
 
+def remove_slash_comments(source, line_comments=True):
+    """Remove C/CSS comments without interpreting comment markers in strings."""
+    result = []
+    i = 0
+    state = "code"
+    quote = None
+    while i < len(source):
+        char = source[i]
+        nxt = source[i + 1] if i + 1 < len(source) else ""
+        if state == "line_comment":
+            if char in "\r\n":
+                result.append(char)
+                state = "code"
+            else:
+                result.append(" " if char != "\t" else "\t")
+            i += 1
+            continue
+        if state == "block_comment":
+            if char == "*" and nxt == "/":
+                result.extend((" ", " "))
+                i += 2
+                state = "code"
+            else:
+                if char in "\r\n":
+                    result.append(char)
+                else:
+                    result.append("\t" if char == "\t" else " ")
+                i += 1
+            continue
+        if state == "string":
+            result.append(char)
+            if char == "\\" and nxt:
+                result.append(nxt)
+                i += 2
+                continue
+            if char == quote:
+                state = "code"
+                quote = None
+            i += 1
+            continue
+        if char in ("'", '"'):
+            result.append(char)
+            quote = char
+            state = "string"
+            i += 1
+            continue
+        if char == "/" and nxt == "*":
+            result.extend((" ", " "))
+            i += 2
+            state = "block_comment"
+            continue
+        matched = line_comments and source.startswith("//", i)
+        if matched:
+            result.extend((" ", " "))
+            i += 2
+            state = "line_comment"
+            continue
+        result.append(char)
+        i += 1
+    return "".join(result)
+
+
+def rust_raw_string_end(source, start):
+    """Return the end of a Rust raw string, or None when no opener is present."""
+    prefix_end = start
+    if source.startswith(("br", "cr"), start):
+        prefix_end += 2
+    elif source.startswith("r", start):
+        prefix_end += 1
+    else:
+        return None
+
+    hash_end = prefix_end
+    while hash_end < len(source) and source[hash_end] == "#":
+        hash_end += 1
+    if hash_end >= len(source) or source[hash_end] != '"':
+        return None
+
+    closing = '"' + "#" * (hash_end - prefix_end)
+    close_start = source.find(closing, hash_end + 1)
+    return None if close_start < 0 else close_start + len(closing)
+
+
+def rust_char_literal_end(source, start):
+    """Return the end of a Rust character literal, excluding Rust lifetimes."""
+    i = start + 1
+    if i >= len(source) or source[i] in "\r\n":
+        return None
+    if source[i] != "\\":
+        return i + 2 if i + 1 < len(source) and source[i + 1] == "'" else None
+
+    i += 1
+    if i >= len(source) or source[i] in "\r\n":
+        return None
+    escape = source[i]
+    if escape == "x":
+        i += 3
+    elif escape == "u" and i + 1 < len(source) and source[i + 1] == "{":
+        close = source.find("}", i + 2)
+        if close < 0:
+            return None
+        i = close + 1
+    else:
+        i += 1
+    return i + 1 if i < len(source) and source[i] == "'" else None
+
+
+def remove_rust_comments(source):
+    """Remove Rust line and nested block comments while preserving literals."""
+    result = []
+    i = 0
+    while i < len(source):
+        char = source[i]
+        raw_end = rust_raw_string_end(source, i)
+        if raw_end is not None:
+            result.append(source[i:raw_end])
+            i = raw_end
+            continue
+
+        if source.startswith(("b\"", "c\""), i):
+            result.append(source[i])
+            result.append('"')
+            i += 2
+            while i < len(source):
+                char = source[i]
+                result.append(char)
+                i += 1
+                if char == "\\" and i < len(source):
+                    result.append(source[i])
+                    i += 1
+                elif char == '"':
+                    break
+            continue
+
+        char_end = rust_char_literal_end(source, i) if source[i] == "'" else None
+        if char_end is not None:
+            result.append(source[i:char_end])
+            i = char_end
+            continue
+
+        if source.startswith("//", i):
+            result.extend((" ", " "))
+            i += 2
+            while i < len(source) and source[i] not in "\r\n":
+                result.append("\t" if source[i] == "\t" else " ")
+                i += 1
+            continue
+
+        if source.startswith("/*", i):
+            result.extend((" ", " "))
+            i += 2
+            depth = 1
+            while i < len(source) and depth:
+                if source.startswith("/*", i):
+                    result.extend((" ", " "))
+                    depth += 1
+                    i += 2
+                elif source.startswith("*/", i):
+                    result.extend((" ", " "))
+                    depth -= 1
+                    i += 2
+                else:
+                    char = source[i]
+                    result.append(char if char in "\r\n" else ("\t" if char == "\t" else " "))
+                    i += 1
+            continue
+
+        if char == '"' or source.startswith(("b'", "c'"), i):
+            if char == '"':
+                quote = '"'
+                result.append(quote)
+                i += 1
+            else:
+                quote = "'"
+                result.extend((char, quote))
+                i += 2
+            while i < len(source):
+                char = source[i]
+                result.append(char)
+                i += 1
+                if char == "\\" and i < len(source):
+                    result.append(source[i])
+                    i += 1
+                elif char == quote:
+                    break
+            continue
+
+        result.append(char)
+        i += 1
+    return "".join(result)
+
+
+def clean_source(source, language):
+    if language == "python":
+        return remove_comments_and_docstrings(source)
+    if language == "c":
+        return remove_slash_comments(source)
+    if language == "css":
+        return remove_slash_comments(source, line_comments=False)
+    if language == "rust":
+        return remove_rust_comments(source)
+    raise ValueError(f"unsupported language: {language}")
+
+
 def read_source(path):
     if path == "-":
         return sys.stdin.read(), "utf-8"
@@ -185,16 +400,95 @@ def write_atomic(path, text, encoding):
         raise
 
 
+def clean_directory(directory):
+    """Remove comments from every supported file under directory, in place."""
+    cleaned = 0
+    failures = []
+    for root, dirs, files in os.walk(directory):
+        dirs[:] = sorted(
+            name
+            for name in dirs
+            if not name.startswith(".") and name not in SKIP_DIRECTORIES
+        )
+        for name in sorted(files):
+            extension = os.path.splitext(name)[1].lower()
+            language = LANGUAGE_BY_EXTENSION.get(extension)
+            if language is None:
+                continue
+            path = os.path.join(root, name)
+            try:
+                source, encoding = read_source(path)
+                write_atomic(path, clean_source(source, language), encoding)
+            except (
+                SyntaxError,
+                tokenize.TokenError,
+                UnicodeDecodeError,
+                ValueError,
+                OSError,
+            ) as e:
+                failures.append((path, e))
+            else:
+                cleaned += 1
+                print(f"Cleaned {path}")
+    return cleaned, failures
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="rmcm",
-        description="Remove comments and docstrings from Python files.",
+        description="Remove comments from source files (Python is the default).",
     )
-    parser.add_argument(
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument(
         "-i",
         "--input",
         help="path to input file ('-' for stdin)",
-        required=True,
+    )
+    target.add_argument(
+        "-a",
+        "--all",
+        metavar="DIRECTORY",
+        nargs="?",
+        const=".",
+        help="recursively remove comments from every supported file under "
+        "DIRECTORY (default: current directory)",
+    )
+    parser.add_argument(
+        "-l",
+        "--language",
+        "--lang",
+        choices=("python", "c", "css", "rust"),
+        default="python",
+        help="source language (default: python)",
+    )
+    parser.add_argument(
+        "--python",
+        dest="language",
+        action="store_const",
+        const="python",
+        help="select Python (the default)",
+    )
+    parser.add_argument(
+        "-c",
+        dest="language",
+        action="store_const",
+        const="c",
+        help="select C-style comments",
+    )
+    parser.add_argument(
+        "--css",
+        dest="language",
+        action="store_const",
+        const="css",
+        help="select CSS comments",
+    )
+    parser.add_argument(
+        "-r",
+        "--rust",
+        dest="language",
+        action="store_const",
+        const="rust",
+        help="select Rust comments",
     )
     action = parser.add_mutually_exclusive_group()
     action.add_argument("-o", "--output", help="path to output file")
@@ -206,6 +500,20 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
 
+    if args.all is not None:
+        if args.print or args.overwrite or args.output is not None:
+            parser.error("-a/--all cannot be combined with -p, -O or -o")
+        if not os.path.isdir(args.all):
+            parser.error(f"not a directory: {args.all}")
+        cleaned, failures = clean_directory(args.all)
+        for path, error in failures:
+            print(f"rmcm: failed to process {path}: {error}", file=sys.stderr)
+        print(f"Cleaned {cleaned} file(s)")
+        if failures:
+            print(f"Failed on {len(failures)} file(s)", file=sys.stderr)
+            return 1
+        return 0
+
     if not args.print and not args.overwrite and args.output is None:
         parser.error("select an output with -p, -O or -o {filepath}")
 
@@ -216,8 +524,8 @@ def main(argv=None):
 
     try:
         source, encoding = read_source(args.input)
-        cleaned = remove_comments_and_docstrings(source)
-    except (SyntaxError, tokenize.TokenError, UnicodeDecodeError) as e:
+        cleaned = clean_source(source, args.language)
+    except (SyntaxError, tokenize.TokenError, UnicodeDecodeError, ValueError) as e:
         print(f"rmcm: failed to process {args.input}: {e}", file=sys.stderr)
         return 1
 
