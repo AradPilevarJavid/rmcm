@@ -10,18 +10,24 @@ before and after a comment does not accidentally join together.
 Python 3.8 or newer is required. The program itself has no runtime
 dependencies.
 
-Install from a cloned source tree for the current user:
+Install globally from a cloned source tree:
 
 ```sh
 git clone https://github.com/thecosmomancer/rmcm.git
 cd rmcm
-python3 -m pip install --user .
+bash setup.sh
 ```
 
-The `bash setup.sh` script runs the same install. Make sure Python's user
-`bin` directory is on your `PATH`. To install into an active virtual
-environment, run `python3 -m pip install .` instead. You can also run the
-source directly: `python3 rmcm.py --help`.
+`setup.sh` creates an isolated virtual environment at `/usr/local/lib/rmcm`,
+installs the package into it, and links the command to
+`/usr/local/bin/rmcm`. It uses `sudo` only when `/usr/local` is not writable by
+the current user. Set `RMCM_PREFIX` to install elsewhere, for example
+`RMCM_PREFIX="$HOME/.local" bash setup.sh`. `/usr/local/bin` is normally already
+on `PATH`.
+
+To install into an active virtual environment instead, run
+`python3 -m pip install .`. You can also run the source directly:
+`python3 rmcm.py --help`.
 
 The project includes `pyproject.toml`, so standard Python packaging tools can
 build and install a wheel or source archive. The license and README are included
