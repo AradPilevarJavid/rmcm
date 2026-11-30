@@ -26,7 +26,7 @@ async def other():
 '''
         self.assertEqual(
             remove_comments_and_docstrings(source),
-            "class Example:\n\n    def method(self):\n\n        return 1\n\nasync def other():\n\n    return 2\n",
+            "class Example:\n\n    def method(self):\n        return 1\n\nasync def other():\n    return 2\n",
         )
 
     def test_preserves_non_docstring_strings(self):
@@ -55,7 +55,7 @@ def function():
 '''
         self.assertEqual(
             remove_comments_and_docstrings(source),
-            "def function():\n\n    return 1\n",
+            "def function():\n    return 1\n",
         )
 
     def test_preserves_multiline_string_contents(self):
@@ -103,6 +103,107 @@ def function():
             remove_comments_and_docstrings("def (:\n")
 
 
+class DocstringLineRemovalTests(unittest.TestCase):
+    """A removed docstring must delete its line, not blank it out."""
+
+    def test_single_line_docstring_line_is_deleted(self):
+        source = 'def f():\n    """doc"""\n    return 1\n'
+        self.assertEqual(
+            remove_comments_and_docstrings(source),
+            "def f():\n    return 1\n",
+        )
+
+    def test_multiline_docstring_deletes_every_line_it_covers(self):
+        source = (
+            "def f():\n"
+            '    """first line\n'
+            "\n"
+            '    last line"""\n'
+            "    return 1\n"
+        )
+        self.assertEqual(
+            remove_comments_and_docstrings(source),
+            "def f():\n    return 1\n",
+        )
+
+    def test_blank_line_after_docstring_is_kept(self):
+        source = 'def f():\n    """doc"""\n\n    return 1\n'
+        self.assertEqual(
+            remove_comments_and_docstrings(source),
+            "def f():\n\n    return 1\n",
+        )
+
+    def test_blank_line_before_docstring_is_kept(self):
+        source = 'class C:\n\n    """doc"""\n    value = 1\n'
+        self.assertEqual(
+            remove_comments_and_docstrings(source),
+            "class C:\n\n    value = 1\n",
+        )
+
+    def test_module_docstring_leaves_no_leading_blank_line(self):
+        source = '"""module"""\n\nimport os\n'
+        self.assertEqual(remove_comments_and_docstrings(source), "import os\n")
+
+    def test_module_docstring_does_not_glue_onto_next_line(self):
+        source = '"""module"""\nimport os\n'
+        self.assertEqual(remove_comments_and_docstrings(source), "import os\n")
+
+    def test_trailing_comment_on_docstring_line_is_deleted_with_it(self):
+        source = 'def f():\n    """doc"""  # explains the docstring\n    return 1\n'
+        self.assertEqual(
+            remove_comments_and_docstrings(source),
+            "def f():\n    return 1\n",
+        )
+
+    def test_parenthesized_docstring_deletes_bracket_lines(self):
+        source = 'def f():\n    (\n        """doc"""\n    )\n    return 1\n'
+        self.assertEqual(
+            remove_comments_and_docstrings(source),
+            "def f():\n    return 1\n",
+        )
+
+    def test_class_body_starts_on_line_after_header(self):
+        source = 'class C:\n    """doc"""\n    value = 1\n'
+        self.assertEqual(
+            remove_comments_and_docstrings(source),
+            "class C:\n    value = 1\n",
+        )
+
+    def test_docstring_only_body_still_replaces_line_with_pass(self):
+        source = 'def f():\n    """doc"""\n\nclass C:\n    """doc"""\n'
+        expected = "def f():\n    pass\n\nclass C:\n    pass\n"
+        cleaned = remove_comments_and_docstrings(source)
+        self.assertEqual(cleaned, expected)
+        compile(cleaned, "<test>", "exec")
+
+    def test_inline_docstring_keeps_code_sharing_its_line(self):
+        source = 'def f(): """doc"""; return 1\nx = """kept"""\n'
+        self.assertEqual(
+            remove_comments_and_docstrings(source),
+            'def f(): return 1\nx = """kept"""\n',
+        )
+
+    def test_inline_docstring_separator_leaves_no_extra_gap(self):
+        source = 'def f():\n    """doc"""; x = 1\n'
+        self.assertEqual(
+            remove_comments_and_docstrings(source),
+            "def f():\n    x = 1\n",
+        )
+
+    def test_tab_indentation_is_preserved(self):
+        source = 'def f():\n\t"""doc"""\n\t# comment\n\treturn 1\n'
+        self.assertEqual(
+            remove_comments_and_docstrings(source),
+            "def f():\n\n\treturn 1\n",
+        )
+
+    def test_blank_lines_inside_removed_docstring_do_not_leak(self):
+        source = 'def f():\n    """one\n\n    two"""\n    return 1\n'
+        cleaned = remove_comments_and_docstrings(source)
+        self.assertEqual(cleaned, "def f():\n    return 1\n")
+        self.assertNotIn("\n\n", cleaned)
+
+
 class OtherLanguageTests(unittest.TestCase):
     def test_c_removes_both_comment_forms_and_preserves_string_markers(self):
         source = 'char *url = "https://example.test/a/*b*/"; // line\nint x; /* block\ncomment */\n'
@@ -118,6 +219,15 @@ class OtherLanguageTests(unittest.TestCase):
         self.assertIn('"/* keep */"', cleaned)
         self.assertNotIn("remove", cleaned)
         self.assertIn("color: red", cleaned)
+
+    def test_unterminated_block_comments_are_left_intact(self):
+        for language, source in (
+            ("c", "int x;\n/* never ends\n"),
+            ("css", "a { } /* oops\n"),
+            ("rust", "fn main() { /* oops\n"),
+        ):
+            with self.subTest(language=language):
+                self.assertEqual(clean_source(source, language), source)
 
     def test_rust_removes_line_and_nested_block_comments(self):
         source = (
