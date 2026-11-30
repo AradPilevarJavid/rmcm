@@ -355,6 +355,13 @@ fn clean_source(source: &str, language: &str) -> Result<String, String> {
     let tree = parse(language, source)?;
     let mut comments = Vec::new();
     collect_comments(tree.root_node(), &mut comments);
+    if language == "css" {
+        // CSS has no line comments, but the tree-sitter-css grammar still
+        // parses `//` as one. Leave those alone to match rmcm.py.
+        comments.retain(|comment| {
+            !source[comment.start_byte()..comment.end_byte()].starts_with("//")
+        });
+    }
     Ok(blank_comments(source, &comments))
 }
 
@@ -761,6 +768,13 @@ def function():
         assert!(cleaned.contains("\"/* keep */\""));
         assert!(!cleaned.contains("remove"));
         assert!(cleaned.contains("color: red"));
+    }
+
+    #[test]
+    fn css_does_not_treat_double_slash_as_a_comment() {
+        let source = "a { color: red; }\n// not a css comment\n";
+        let cleaned = clean_source(source, "css").unwrap();
+        assert_eq!(cleaned, source);
     }
 
     #[test]
