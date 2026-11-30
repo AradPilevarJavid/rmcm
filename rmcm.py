@@ -44,7 +44,18 @@ def character_column(line, byte_column):
     return len(line.encode("utf-8")[:byte_column].decode("utf-8"))
 
 
+def is_trailing_comment_or_blank(remainder):
+    """True when only whitespace or a comment follows on the line."""
+    stripped = remainder.strip()
+    return stripped == "" or stripped.startswith("#")
+
+
 def docstring_spans(tree, source_text):
+    """Return (start_line, start_col, end_line, end_col, needs_pass, owns_line).
+
+    ``owns_line`` is true when the docstring statement is the only thing on its
+    lines, so the whole line range can be deleted instead of blanked.
+    """
     spans = []
     lines = source_text.splitlines(keepends=True)
     for node in ast.walk(tree):
@@ -57,19 +68,17 @@ def docstring_spans(tree, source_text):
             continue
         expression = node.body[0]
         needs_pass = not isinstance(node, ast.Module) and len(node.body) == 1
-        spans.append(
-            (
-                expression.lineno,
-                character_column(
-                    lines[expression.lineno - 1], expression.col_offset
-                ),
-                expression.end_lineno,
-                character_column(
-                    lines[expression.end_lineno - 1], expression.end_col_offset
-                ),
-                needs_pass,
-            )
+        start_line, end_line = expression.lineno, expression.end_lineno
+        start_col = character_column(lines[start_line - 1], expression.col_offset)
+        end_col = character_column(lines[end_line - 1], expression.end_col_offset)
+        owns_line = (
+            lines[start_line - 1][:start_col].strip() == ""
+            and is_trailing_comment_or_blank(lines[end_line - 1][end_col:])
         )
+        if owns_line:
+            # Swallow a trailing comment so the whole line disappears together.
+            end_col = len(lines[end_line - 1].rstrip("\r\n"))
+        spans.append((start_line, start_col, end_line, end_col, needs_pass, owns_line))
     return spans
 
 
@@ -103,10 +112,11 @@ def remove_comments_and_docstrings(source):
     io_obj = io.StringIO(source)
     out_tokens = []
     protected_lines = set()
+    dropped_lines = set()
 
     last_lineno = -1
     last_col = 0
-    line_index = 0
+    out_newline_count = 0
     emitted_pass = set()
     removed_docstring_end = None
 
@@ -122,14 +132,28 @@ def remove_comments_and_docstrings(source):
         needs_pass = span is not None and span[4] and span not in emitted_pass
         emit = span is None or needs_pass
 
+        if span is not None and span[5] and not span[4]:
+            # The docstring owns its lines: delete them instead of blanking them.
+            dropped_lines.add(out_newline_count)
+
+        dropped_separator = False
         if token_type == tokenize.OP and token_string == ";" and removed_docstring_end:
             if removed_docstring_end[0] == start_line and removed_docstring_end[1] <= start_col:
                 # The separator after a removed inline docstring is redundant.
                 emit = False
+                dropped_separator = True
             removed_docstring_end = None
 
-        if emit and start_col > last_col:
-            out_tokens.append(" " * (start_col - last_col))
+        # Keep the layout in front of a removed docstring so surrounding code
+        # keeps its spacing.
+        removing_docstring = span is not None and not span[4]
+        if (emit or removing_docstring) and start_col > last_col:
+            prefix = line[:start_col]
+            if last_col == 0 and prefix.strip() == "":
+                # Preserve the original indentation characters (tabs included).
+                out_tokens.append(prefix)
+            else:
+                out_tokens.append(" " * (start_col - last_col))
 
         if needs_pass:
             out_tokens.append("pass")
@@ -142,16 +166,24 @@ def remove_comments_and_docstrings(source):
             if is_protected_comment(tok, source_lines):
                 out_tokens.append(token_string)
         else:
+            if token_type not in STRUCTURAL_TOKENS and "\n" in token_string:
+                protected_lines.update(
+                    range(
+                        out_newline_count,
+                        out_newline_count + token_string.count("\n") + 1,
+                    )
+                )
             out_tokens.append(token_string)
-
-        if token_type not in STRUCTURAL_TOKENS and "\n" in token_string:
-            protected_lines.update(
-                range(line_index, line_index + token_string.count("\n") + 1)
-            )
-        line_index += token_string.count("\n")
+            out_newline_count += token_string.count("\n")
 
         last_lineno = end_line
-        last_col = end_col
+        if dropped_separator:
+            # Consume the whitespace the separator used to occupy so the
+            # following code keeps its original column.
+            tail = line[end_col:]
+            last_col = end_col + len(tail) - len(tail.lstrip(" \t"))
+        else:
+            last_col = end_col
 
     cleaned = "".join(out_tokens)
 
@@ -159,6 +191,8 @@ def remove_comments_and_docstrings(source):
     result_lines = []
     blank_run = 0
     for index, ln in enumerate(lines):
+        if index in dropped_lines:
+            continue
         if index in protected_lines:
             result_lines.append(ln)
             blank_run = 0
@@ -180,6 +214,8 @@ def remove_slash_comments(source, line_comments=True):
     i = 0
     state = "code"
     quote = None
+    open_block_start = None
+    open_block_result = None
     while i < len(source):
         char = source[i]
         nxt = source[i + 1] if i + 1 < len(source) else ""
@@ -221,6 +257,8 @@ def remove_slash_comments(source, line_comments=True):
             i += 1
             continue
         if char == "/" and nxt == "*":
+            open_block_start = i
+            open_block_result = len(result)
             result.extend((" ", " "))
             i += 2
             state = "block_comment"
@@ -233,6 +271,10 @@ def remove_slash_comments(source, line_comments=True):
             continue
         result.append(char)
         i += 1
+    if state == "block_comment" and open_block_start is not None:
+        # An unterminated block comment is left intact instead of blanking the
+        # rest of the file, which would silently delete code.
+        return "".join(result[:open_block_result]) + source[open_block_start:]
     return "".join(result)
 
 
@@ -285,6 +327,9 @@ def remove_rust_comments(source):
     """Remove Rust line and nested block comments while preserving literals."""
     result = []
     i = 0
+    depth = 0
+    open_block_start = None
+    open_block_result = None
     while i < len(source):
         char = source[i]
         raw_end = rust_raw_string_end(source, i)
@@ -323,6 +368,8 @@ def remove_rust_comments(source):
             continue
 
         if source.startswith("/*", i):
+            open_block_start = i
+            open_block_result = len(result)
             result.extend((" ", " "))
             i += 2
             depth = 1
@@ -363,6 +410,10 @@ def remove_rust_comments(source):
 
         result.append(char)
         i += 1
+    if depth and open_block_start is not None:
+        # An unterminated block comment is left intact instead of blanking the
+        # rest of the file, which would silently delete code.
+        return "".join(result[:open_block_result]) + source[open_block_start:]
     return "".join(result)
 
 
