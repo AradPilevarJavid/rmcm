@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tree_sitter::{Language, Node, Parser};
+use rmcm::{SourceLanguage, clean_source};
 
 const HELP: &str = "\
 usage: rmcm [-h] (-i INPUT | -a [DIRECTORY]) [-l {python,c,css,rust}]
@@ -29,346 +29,10 @@ options:
   -p, --print           print output to stdout
 ";
 
-fn language_for(name: &str) -> Option<Language> {
-    match name {
-        "python" => Some(Language::new(tree_sitter_python::LANGUAGE)),
-        "c" => Some(Language::new(tree_sitter_c::LANGUAGE)),
-        "css" => Some(Language::new(tree_sitter_css::LANGUAGE)),
-        "rust" => Some(Language::new(tree_sitter_rust::LANGUAGE)),
-        _ => None,
-    }
-}
-
-fn language_for_extension(path: &Path) -> Option<&'static str> {
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    match extension.as_str() {
-        "py" | "pyw" => Some("python"),
-        "c" | "h" => Some("c"),
-        "css" => Some("css"),
-        "rs" => Some("rust"),
-        _ => None,
-    }
-}
-
-fn parse(language: &str, source: &str) -> Result<tree_sitter::Tree, String> {
-    let grammar =
-        language_for(language).ok_or_else(|| format!("unsupported language: {language}"))?;
-    let mut parser = Parser::new();
-    parser
-        .set_language(&grammar)
-        .map_err(|error| error.to_string())?;
-    parser
-        .parse(source, None)
-        .ok_or_else(|| "failed to parse source".to_string())
-}
-
-fn is_comment(node: Node) -> bool {
-    node.kind().contains("comment")
-}
-
-/// Collect every comment node in the tree.
-fn collect_comments<'a>(node: Node<'a>, comments: &mut Vec<Node<'a>>) {
-    if is_comment(node) {
-        comments.push(node);
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_comments(child, comments);
-    }
-}
-
-/// Blanks out comment bytes while preserving newlines and tabs, matching the
-/// whitespace-preserving behavior of the previous hand-written scanners.
-fn blank_comments(source: &str, comments: &[Node]) -> String {
-    let mut bytes = source.as_bytes().to_vec();
-    for comment in comments {
-        for byte in &mut bytes[comment.start_byte()..comment.end_byte()] {
-            if !matches!(*byte, b'\n' | b'\r' | b'\t') {
-                *byte = b' ';
-            }
-        }
-    }
-    String::from_utf8(bytes).expect("replacing comment bytes with spaces keeps UTF-8 valid")
-}
-
-struct DocSpan {
-    start: usize,
-    end: usize,
-    needs_pass: bool,
-    owns_line: bool,
-}
-
-fn named_children_without_comments<'a>(node: Node<'a>) -> Vec<Node<'a>> {
-    let mut cursor = node.walk();
-    node.named_children(&mut cursor)
-        .filter(|child| !is_comment(*child))
-        .collect()
-}
-
-/// True for string literals that Python's AST would represent as a `str`
-/// constant. f-strings (`JoinedStr`) and byte strings are not docstrings.
-fn is_string_literal(node: Node, source: &str) -> bool {
-    if node.kind() != "string" {
-        return false;
-    }
-    let text = &source[node.start_byte()..node.end_byte()];
-    let prefix_end = text.find(['\'', '"']).unwrap_or(0);
-    let prefix = text[..prefix_end].to_ascii_lowercase();
-    !prefix.contains(['f', 'b'])
-}
-
-fn is_string_expression(node: Node, source: &str) -> bool {
-    match node.kind() {
-        "string" => is_string_literal(node, source),
-        "concatenated_string" => {
-            let children = named_children_without_comments(node);
-            !children.is_empty()
-                && children
-                    .iter()
-                    .all(|child| is_string_literal(*child, source))
-        }
-        "parenthesized_expression" => named_children_without_comments(node)
-            .first()
-            .is_some_and(|child| is_string_expression(*child, source)),
-        _ => false,
-    }
-}
-
-fn line_start(source: &str, offset: usize) -> usize {
-    source[..offset].rfind('\n').map_or(0, |index| index + 1)
-}
-
-fn line_end(source: &str, offset: usize) -> usize {
-    source[offset..]
-        .find('\n')
-        .map_or(source.len(), |index| offset + index)
-}
-
-fn docstring_spans(source: &str, root: Node) -> Vec<DocSpan> {
-    fn visit(node: Node, source: &str, spans: &mut Vec<DocSpan>) {
-        if matches!(
-            node.kind(),
-            "module" | "class_definition" | "function_definition"
-        ) {
-            let body = if node.kind() == "module" {
-                Some(node)
-            } else {
-                node.child_by_field_name("body")
-            };
-            if let Some(body) = body {
-                let statements = named_children_without_comments(body);
-                if let Some(first) = statements.first() {
-                    if first.kind() == "expression_statement"
-                        && first
-                            .named_child(0)
-                            .is_some_and(|expression| is_string_expression(expression, source))
-                    {
-                        let start = first.start_byte();
-                        let end = first.end_byte();
-                        let needs_pass = node.kind() != "module" && statements.len() == 1;
-
-                        let prefix = &source[line_start(source, start)..start];
-                        let remainder_end = line_end(source, end);
-                        let remainder = &source[end..remainder_end];
-                        let trailing = remainder.trim();
-                        let owns_line = prefix.trim().is_empty()
-                            && (trailing.is_empty() || trailing.starts_with('#'));
-
-                        spans.push(DocSpan {
-                            start,
-                            end,
-                            needs_pass,
-                            owns_line,
-                        });
-                    }
-                }
-            }
-        }
-
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            visit(child, source, spans);
-        }
-    }
-
-    let mut spans = Vec::new();
-    visit(root, source, &mut spans);
-    spans
-}
-
-fn extends_coding_cookie(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    if !trimmed.starts_with('#') {
-        return false;
-    }
-    let Some(index) = trimmed.find("coding").or_else(|| trimmed.find("Coding")) else {
-        return false;
-    };
-    let rest = &trimmed[index + "coding".len()..];
-    let Some(rest) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('=')) else {
-        return false;
-    };
-    rest.trim_start()
-        .starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-}
-
-fn is_protected_comment(source: &str, line_number: usize, start: usize) -> bool {
-    let line = &source[line_start(source, start)..line_end(source, start)];
-    if line_number == 1 && line.trim_start().starts_with("#!") {
-        return true;
-    }
-    line_number <= 2 && extends_coding_cookie(line)
-}
-
-fn python_clean(source: &str) -> Result<String, String> {
-    let tree = parse("python", source)?;
-    if tree.root_node().has_error() {
-        return Err("invalid syntax".to_string());
-    }
-
-    let docstrings = docstring_spans(source, tree.root_node());
-    let mut edits: Vec<(usize, usize, Edit)> = Vec::new();
-
-    for span in &docstrings {
-        if span.needs_pass {
-            edits.push((span.start, span.end, Edit::Replace("pass")));
-        } else if span.owns_line {
-            let start = line_start(source, span.start);
-            let end = match source[span.end..].find('\n') {
-                Some(index) => span.end + index + 1,
-                None => source.len(),
-            };
-            edits.push((start, end, Edit::Delete));
-        } else {
-            // Drop the separator that followed the removed inline docstring.
-            let mut end = span.end;
-            let bytes = source.as_bytes();
-            while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
-                end += 1;
-            }
-            if end < bytes.len() && bytes[end] == b';' {
-                end += 1;
-                while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
-                    end += 1;
-                }
-            }
-            edits.push((span.start, end, Edit::Delete));
-        }
-    }
-
-    let mut comments = Vec::new();
-    collect_comments(tree.root_node(), &mut comments);
-    for comment in comments {
-        if !comment.kind().eq("comment") {
-            continue;
-        }
-        let line_number = source[..comment.start_byte()]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count()
-            + 1;
-        if is_protected_comment(source, line_number, comment.start_byte()) {
-            continue;
-        }
-        edits.push((comment.start_byte(), comment.end_byte(), Edit::Delete));
-    }
-
-    let edited = apply_edits(source, edits);
-    Ok(normalize_python(&edited))
-}
-
-#[derive(Clone, Copy)]
-enum Edit {
-    Delete,
-    Replace(&'static str),
-}
-
-fn apply_edits(source: &str, mut edits: Vec<(usize, usize, Edit)>) -> String {
-    edits.sort_by_key(|edit| (edit.0, edit.1));
-    let mut result = String::with_capacity(source.len());
-    let mut cursor = 0;
-    for (start, end, edit) in edits {
-        if start < cursor {
-            // Overlapping regions (for example a trailing comment on a deleted
-            // docstring line) are already covered by the earlier edit.
-            continue;
-        }
-        result.push_str(&source[cursor..start]);
-        if let Edit::Replace(text) = edit {
-            result.push_str(text);
-        }
-        cursor = end;
-    }
-    result.push_str(&source[cursor..]);
-    result
-}
-
-fn multiline_string_lines(source: &str) -> Result<Vec<usize>, String> {
-    let tree = parse("python", source)?;
-    let mut lines = Vec::new();
-    fn visit(node: Node, lines: &mut Vec<usize>) {
-        if matches!(node.kind(), "string" | "concatenated_string") {
-            let text_has_newline = node.start_position().row != node.end_position().row;
-            if text_has_newline {
-                lines.extend(node.start_position().row..=node.end_position().row);
-            }
-            return;
-        }
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            visit(child, lines);
-        }
-    }
-    visit(tree.root_node(), &mut lines);
-    Ok(lines)
-}
-
-fn normalize_python(source: &str) -> String {
-    let protected = multiline_string_lines(source).unwrap_or_default();
-    let mut result = Vec::new();
-    let mut blank_run = 0;
-    for (index, line) in source.split('\n').enumerate() {
-        if protected.contains(&index) {
-            result.push(line.to_string());
-            blank_run = 0;
-            continue;
-        }
-        if line.trim().is_empty() {
-            blank_run += 1;
-            if blank_run <= 1 {
-                result.push(String::new());
-            }
-        } else {
-            blank_run = 0;
-            result.push(line.trim_end().to_string());
-        }
-    }
-    let joined = result.join("\n");
-    format!("{}\n", joined.trim_matches('\n'))
-}
-
-fn clean_source(source: &str, language: &str) -> Result<String, String> {
-    if language == "python" {
-        return python_clean(source);
-    }
-    let tree = parse(language, source)?;
-    let mut comments = Vec::new();
-    collect_comments(tree.root_node(), &mut comments);
-    if language == "css" {
-        // CSS has no line comments, but the tree-sitter-css grammar still
-        // parses `//` as one. Leave those alone to match rmcm.py.
-        comments.retain(|comment| {
-            !source[comment.start_byte()..comment.end_byte()].starts_with("//")
-        });
-    }
-    Ok(blank_comments(source, &comments))
-}
-
 struct Options {
     input: Option<String>,
     all: Option<String>,
-    language: String,
+    language: SourceLanguage,
     output: Option<String>,
     overwrite: bool,
     print: bool,
@@ -383,7 +47,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
         input: None,
         all: None,
-        language: "python".to_string(),
+        language: SourceLanguage::default(),
         output: None,
         overwrite: false,
         print: false,
@@ -424,12 +88,14 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                 }
             }
             "-l" | "--language" | "--lang" => {
-                options.language = value(&mut index)?;
+                let name = value(&mut index)?;
+                options.language = SourceLanguage::from_name(&name)
+                    .ok_or_else(|| format!("unsupported language: {name}"))?;
             }
-            "--python" => options.language = "python".to_string(),
-            "-c" => options.language = "c".to_string(),
-            "--css" => options.language = "css".to_string(),
-            "-r" | "--rust" => options.language = "rust".to_string(),
+            "--python" => options.language = SourceLanguage::Python,
+            "-c" => options.language = SourceLanguage::C,
+            "--css" => options.language = SourceLanguage::Css,
+            "-r" | "--rust" => options.language = SourceLanguage::Rust,
             "-o" | "--output" => {
                 if options.overwrite {
                     return Err("-o/--output cannot be combined with -O".to_string());
@@ -453,9 +119,6 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     }
     if options.all.is_some() && (options.print || options.overwrite || options.output.is_some()) {
         return Err("-a/--all cannot be combined with -p, -O or -o".to_string());
-    }
-    if !matches!(options.language.as_str(), "python" | "c" | "css" | "rust") {
-        return Err(format!("unsupported language: {}", options.language));
     }
     Ok(options)
 }
@@ -513,7 +176,7 @@ fn clean_directory(directory: &str) -> (usize, Vec<(PathBuf, String)>) {
                     continue;
                 }
                 walk(&path, cleaned, failures);
-            } else if let Some(language) = language_for_extension(&path) {
+            } else if let Some(language) = SourceLanguage::for_path(&path) {
                 let display = path.to_string_lossy().into_owned();
                 let result = read_source(&display).and_then(|source| {
                     let cleaned_source = clean_source(&source, language)?;
@@ -579,7 +242,7 @@ fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let cleaned = match clean_source(&source, &options.language) {
+    let cleaned = match clean_source(&source, options.language) {
         Ok(cleaned) => cleaned,
         Err(error) => {
             eprintln!("rmcm: failed to process {input}: {error}");
@@ -604,233 +267,4 @@ fn run(args: &[String]) -> i32 {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     process::exit(run(&args));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn removes_docstrings_in_all_supported_scopes() {
-        let source = r#""""module"""
-class Example:
-    r"""class"""
-
-    def method(self):
-        'method'
-        return 1
-
-async def other():
-    """async"""
-    return 2
-"#;
-        assert_eq!(
-            clean_source(source, "python").unwrap(),
-            "class Example:\n\n    def method(self):\n        return 1\n\nasync def other():\n    return 2\n"
-        );
-    }
-
-    #[test]
-    fn preserves_non_docstring_strings() {
-        let source = r#"value = """assigned"""
-"""not a docstring"""
-items = [
-    """item""",
-]
-def function():
-    f"""not a docstring {1}"""
-    if True:
-        """not a docstring"""
-"#;
-        assert_eq!(clean_source(source, "python").unwrap(), source);
-    }
-
-    #[test]
-    fn removes_multiline_and_parenthesized_docstrings() {
-        let source = "def function():\n    (\n        \"\"\"first line\n        second line\"\"\"\n    )\n    return 1\n";
-        assert_eq!(
-            clean_source(source, "python").unwrap(),
-            "def function():\n    return 1\n"
-        );
-    }
-
-    #[test]
-    fn preserves_multiline_string_contents() {
-        let source = "x = \"\"\"a\n\n\nb   \nc\"\"\"\n";
-        assert_eq!(clean_source(source, "python").unwrap(), source);
-    }
-
-    #[test]
-    fn inserts_pass_for_docstring_only_bodies() {
-        let source = "def f():\n    \"\"\"doc\"\"\"\n\nclass C:\n    \"\"\"doc\"\"\"\n\nasync def g():\n    \"\"\"doc\"\"\"\n";
-        let cleaned = clean_source(source, "python").unwrap();
-        let expected = "def f():\n    pass\n\nclass C:\n    pass\n\nasync def g():\n    pass\n";
-        assert_eq!(cleaned, expected);
-    }
-
-    #[test]
-    fn inserts_pass_for_parenthesized_docstring_only_body() {
-        let source = "def f():\n    (\n        \"\"\"doc\"\"\"\n    )\n";
-        assert_eq!(
-            clean_source(source, "python").unwrap(),
-            "def f():\n    pass\n"
-        );
-    }
-
-    #[test]
-    fn preserves_inline_docstring_suite() {
-        let source = "def f(): \"\"\"doc\"\"\"; return 1\n";
-        assert_eq!(
-            clean_source(source, "python").unwrap(),
-            "def f(): return 1\n"
-        );
-    }
-
-    #[test]
-    fn preserves_shebang_and_encoding_cookie() {
-        let source = "#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\n# gone\nprint(1)\n";
-        assert_eq!(
-            clean_source(source, "python").unwrap(),
-            "#!/usr/bin/env python3\n# -*- coding: utf-8 -*-\n\nprint(1)\n"
-        );
-    }
-
-    #[test]
-    fn raises_on_invalid_syntax() {
-        assert!(clean_source("def (:\n", "python").is_err());
-    }
-
-    #[test]
-    fn deletes_docstring_lines_instead_of_blanking_them() {
-        let source = "def f():\n    \"\"\"first line\n\n    last line\"\"\"\n    return 1\n";
-        assert_eq!(
-            clean_source(source, "python").unwrap(),
-            "def f():\n    return 1\n"
-        );
-    }
-
-    #[test]
-    fn keeps_blank_lines_surrounding_a_removed_docstring() {
-        let after = "def f():\n    \"\"\"doc\"\"\"\n\n    return 1\n";
-        assert_eq!(
-            clean_source(after, "python").unwrap(),
-            "def f():\n\n    return 1\n"
-        );
-        let before = "class C:\n\n    \"\"\"doc\"\"\"\n    value = 1\n";
-        assert_eq!(
-            clean_source(before, "python").unwrap(),
-            "class C:\n\n    value = 1\n"
-        );
-    }
-
-    #[test]
-    fn module_docstrings_leave_no_blank_line() {
-        assert_eq!(
-            clean_source("\"\"\"module\"\"\"\n\nimport os\n", "python").unwrap(),
-            "import os\n"
-        );
-        assert_eq!(
-            clean_source("\"\"\"module\"\"\"\nimport os\n", "python").unwrap(),
-            "import os\n"
-        );
-    }
-
-    #[test]
-    fn deletes_trailing_comment_on_docstring_line() {
-        let source = "def f():\n    \"\"\"doc\"\"\"  # explains the docstring\n    return 1\n";
-        assert_eq!(
-            clean_source(source, "python").unwrap(),
-            "def f():\n    return 1\n"
-        );
-    }
-
-    #[test]
-    fn collapses_comment_blank_lines() {
-        let source = "# a\n# b\n\n\n# c\nx = 1  # tail\n";
-        assert_eq!(clean_source(source, "python").unwrap(), "x = 1\n");
-    }
-
-    #[test]
-    fn c_removes_both_comment_forms_and_preserves_string_markers() {
-        let source =
-            "char *url = \"https://example.test/a/*b*/\"; // line\nint x; /* block\ncomment */\n";
-        let cleaned = clean_source(source, "c").unwrap();
-        assert!(cleaned.contains("\"https://example.test/a/*b*/\""));
-        assert!(!cleaned.contains("line"));
-        assert!(!cleaned.contains("block"));
-        assert_eq!(cleaned.matches('\n').count(), source.matches('\n').count());
-    }
-
-    #[test]
-    fn css_removes_block_comments_and_preserves_string_markers() {
-        let source = "a { content: \"/* keep */\"; /* remove */ color: red; }\n";
-        let cleaned = clean_source(source, "css").unwrap();
-        assert!(cleaned.contains("\"/* keep */\""));
-        assert!(!cleaned.contains("remove"));
-        assert!(cleaned.contains("color: red"));
-    }
-
-    #[test]
-    fn css_does_not_treat_double_slash_as_a_comment() {
-        let source = "a { color: red; }\n// not a css comment\n";
-        let cleaned = clean_source(source, "css").unwrap();
-        assert_eq!(cleaned, source);
-    }
-
-    #[test]
-    fn rust_removes_line_and_nested_block_comments() {
-        let source = "fn main() { // line comment\n    let value = 1; /* outer /* nested */ outer tail */\n}\n";
-        let cleaned = clean_source(source, "rust").unwrap();
-        assert!(!cleaned.contains("line comment"));
-        assert!(!cleaned.contains("nested"));
-        assert!(!cleaned.contains("outer tail"));
-        assert_eq!(cleaned.matches('\n').count(), source.matches('\n').count());
-    }
-
-    #[test]
-    fn rust_preserves_raw_strings_characters_and_lifetimes() {
-        let source = "fn borrow<'a>(value: &'a str) -> &'a str {\n    let text = r###\"// keep /* keep */ \"## keep\"###; // remove\n    let byte_text = br#\"/* byte raw */ // preserved\"#;\n    let slash = '/';\n    let escaped = \"quote: \\\" // still a string\";\n    value /* strip */\n}\n";
-        let cleaned = clean_source(source, "rust").unwrap();
-        assert!(cleaned.contains("r###\"// keep /* keep */ \"## keep\"###"));
-        assert!(cleaned.contains("br#\"/* byte raw */ // preserved\"#"));
-        assert!(cleaned.contains("let slash = '/';"));
-        assert!(cleaned.contains("'a"));
-        assert!(cleaned.contains("// still a string"));
-        assert!(!cleaned.contains("remove"));
-        assert!(!cleaned.contains("strip"));
-    }
-
-    #[test]
-    fn rust_cleaned_output_compiles() {
-        if std::process::Command::new("rustc")
-            .arg("--version")
-            .output()
-            .is_err()
-        {
-            return;
-        }
-        let source = "pub fn get<'a>(value: &'a str) -> &'a str {\n    let raw = r##\"/* preserved */ // preserved\"##; // remove\n    let byte = br#\"// preserved\"#;\n    let ch = '/';\n    let _ = (raw, byte, ch);\n    value /* outer /* nested */ comment */\n}\n";
-        let cleaned = clean_source(source, "rust").unwrap();
-        let directory = std::env::temp_dir().join(format!("rmcm-rustc-{}", process::id()));
-        fs::create_dir_all(&directory).unwrap();
-        let source_path = directory.join("cleaned.rs");
-        fs::write(&source_path, &cleaned).unwrap();
-        let output = std::process::Command::new("rustc")
-            .args([
-                "--edition=2021",
-                "--crate-type=lib",
-                "--emit=metadata",
-                "-o",
-            ])
-            .arg(directory.join("cleaned.rmeta"))
-            .arg(&source_path)
-            .output()
-            .unwrap();
-        let _ = fs::remove_dir_all(&directory);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
 }
