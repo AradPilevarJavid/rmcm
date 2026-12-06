@@ -1,2 +1,0 @@
-# rmcm itself has no runtime dependencies; these are for running the tests.
-pytest>=7

@@ -2,6 +2,10 @@
 name = "rmcm"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.90"
+description = "Remove comments from Python, C, CSS, and Rust source files"
+license = "MIT"
+readme = "README.md"
 
 [dependencies]
 tree-sitter = "0.27.2"
