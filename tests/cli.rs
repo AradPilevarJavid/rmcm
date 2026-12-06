@@ -1,7 +1,8 @@
+mod common;
+
+use common::{rmcm, run_stdin};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -39,27 +40,6 @@ impl Drop for TempDir {
     }
 }
 
-fn rmcm() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_rmcm"))
-}
-
-fn run_stdin(args: &[&str], input: &str) -> std::process::Output {
-    let mut child = rmcm()
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
-    child.wait_with_output().unwrap()
-}
-
 #[test]
 fn print_has_no_extra_blank_line() {
     let directory = TempDir::new();
@@ -80,6 +60,47 @@ fn reads_from_stdin() {
 }
 
 #[test]
+fn accepts_long_options_with_attached_values() {
+    let directory = TempDir::new();
+    let target = directory.path().join("cleaned.c");
+    let output = run_stdin(
+        &[
+            "--input=-",
+            "--lang=c",
+            &format!("--output={}", target.display()),
+        ],
+        "int x; // remove\n",
+    );
+    assert!(output.status.success(), "{:?}", output);
+    assert_eq!(fs::read_to_string(target).unwrap(), "int x;          \n");
+
+    let input = directory.file("demo.py", "# remove\nx = 1\n");
+    let output = rmcm()
+        .arg(format!("--all={}", directory.path().display()))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    assert_eq!(fs::read_to_string(input).unwrap(), "x = 1\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn all_does_not_follow_symlinks() {
+    let directory = TempDir::new();
+    let outside = TempDir::new();
+    let source = "# keep\nx = 1\n";
+    let outside_file = outside.file("outside.py", source);
+    let linked_file = directory.path().join("linked.py");
+    std::os::unix::fs::symlink(&outside_file, &linked_file).unwrap();
+    std::os::unix::fs::symlink(outside.path(), directory.path().join("nested")).unwrap();
+    std::os::unix::fs::symlink(directory.path(), directory.path().join("loop")).unwrap();
+    let output = rmcm().arg("-a").arg(directory.path()).output().unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    assert!(linked_file.is_symlink());
+    assert_eq!(fs::read_to_string(outside_file).unwrap(), source);
+}
+
+#[test]
 fn help_lists_all_options() {
     let output = rmcm().arg("--help").output().unwrap();
     assert!(output.status.success());
@@ -91,6 +112,7 @@ fn help_lists_all_options() {
         "--print",
         "--all",
         "--python",
+        "-c",
         "--css",
         "--rust",
     ] {
@@ -187,13 +209,24 @@ fn language_selectors_write_cleaned_source() {
         "int value = 1;          \n"
     );
 
-    let output = run_stdin(
-        &["--rust", "-i", "-", "-p"],
+    let source = directory.file(
+        "input.rs",
         "fn main() { let s = r#\"/* keep */\"#; // remove\n}\n",
     );
-    let cleaned = String::from_utf8_lossy(&output.stdout);
-    assert!(cleaned.contains("r#\"/* keep */\"#"));
-    assert!(!cleaned.contains("remove"));
+    let output_path = directory.path().join("output.rs");
+    let output = rmcm()
+        .arg("--rust")
+        .arg("-i")
+        .arg(&source)
+        .arg("-o")
+        .arg(&output_path)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        fs::read_to_string(output_path).unwrap(),
+        "fn main() { let s = r#\"/* keep */\"#;          \n}\n",
+    );
 
     let output = run_stdin(
         &["--css", "-i", "-", "-p"],
@@ -201,6 +234,25 @@ fn language_selectors_write_cleaned_source() {
     );
     assert!(output.status.success());
     assert!(!String::from_utf8_lossy(&output.stdout).contains("remove"));
+}
+
+#[test]
+fn python_selector_and_implicit_default() {
+    for selector in [&[][..], &["--python"], &["--lang", "python"]] {
+        let directory = TempDir::new();
+        let source = directory.file("input.py", "# remove\nx = 1\n");
+        let output_path = directory.path().join("output.py");
+        let output = rmcm()
+            .args(selector)
+            .arg("-i")
+            .arg(source)
+            .arg("-o")
+            .arg(&output_path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "selector {selector:?}");
+        assert_eq!(fs::read_to_string(output_path).unwrap(), "x = 1\n");
+    }
 }
 
 #[test]

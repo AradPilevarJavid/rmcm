@@ -59,6 +59,7 @@ pub fn clean_source(source: &str, language: SourceLanguage) -> Result<String, St
     }
 
     let mut edits = Vec::new();
+    let mut empty_suite = false;
     walk(root, |node| {
         // CSS's separate js_comment node is deliberately not a CSS comment.
         if matches!(node.kind(), "comment" | "line_comment" | "block_comment") {
@@ -74,13 +75,19 @@ pub fn clean_source(source: &str, language: SourceLanguage) -> Result<String, St
             // For Rust, the outer comment already includes any nested nodes.
             return false;
         }
-        if language == SourceLanguage::Python
-            && let Some(edit) = python::docstring_edit(source, node)
-        {
-            edits.push(edit);
+        if language == SourceLanguage::Python {
+            if python::is_empty_suite(node) {
+                empty_suite = true;
+            }
+            if let Some(edit) = python::docstring_edit(source, node) {
+                edits.push(edit);
+            }
         }
         true
     });
+    if empty_suite {
+        return Err("invalid syntax: expected a statement in the suite".to_string());
+    }
 
     let edited = apply_edits(source, edits);
     if language == SourceLanguage::Python {
@@ -141,8 +148,8 @@ fn apply_edits(source: &str, mut edits: Vec<Edit>) -> String {
         match replacement {
             Replacement::Text(text) => result.push_str(text),
             Replacement::Whitespace => {
-                result.extend(source[range.clone()].bytes().map(|byte| match byte {
-                    b'\n' | b'\r' | b'\t' => char::from(byte),
+                result.extend(source[range.clone()].chars().map(|ch| match ch {
+                    '\n' | '\r' | '\t' => ch,
                     _ => ' ',
                 }))
             }

@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -55,14 +55,24 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut index = 0;
     let mut target_seen = false;
     while index < args.len() {
-        let arg = &args[index];
+        let raw_arg = args[index].as_str();
+        let (arg, attached) = match raw_arg.split_once('=') {
+            Some((name @ ("--input" | "--output" | "--language" | "--lang" | "--all"), value)) => {
+                (name, Some(value))
+            }
+            _ => (raw_arg, None),
+        };
         let value = |index: &mut usize| -> Result<String, String> {
+            if let Some(value) = attached {
+                return Ok(value.to_string());
+            }
             *index += 1;
             args.get(*index)
+                .filter(|value| value.as_str() == "-" || !value.starts_with('-'))
                 .cloned()
                 .ok_or_else(|| format!("option {arg} requires a value"))
         };
-        match arg.as_str() {
+        match arg {
             "-h" | "--help" => {
                 print!("{HELP}");
                 process::exit(0);
@@ -80,7 +90,9 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                 }
                 target_seen = true;
                 let next = args.get(index + 1);
-                if next.is_some_and(|next| !next.starts_with('-')) {
+                if let Some(directory) = attached {
+                    options.all = Some(directory.to_string());
+                } else if next.is_some_and(|next| !next.starts_with('-')) {
                     index += 1;
                     options.all = next.cloned();
                 } else {
@@ -123,33 +135,29 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     Ok(options)
 }
 
-fn read_source(path: &str) -> Result<String, String> {
-    if path == "-" {
-        let mut source = String::new();
-        std::io::stdin()
-            .read_to_string(&mut source)
-            .map_err(|error| error.to_string())?;
-        return Ok(source);
+fn read_input(input: &str) -> io::Result<String> {
+    if input != "-" {
+        return fs::read_to_string(input);
     }
-    fs::read_to_string(path).map_err(|error| error.to_string())
+    let mut source = String::new();
+    io::stdin().read_to_string(&mut source)?;
+    Ok(source)
 }
 
-fn write_atomic(path: &str, text: &str) -> Result<(), String> {
-    let target = PathBuf::from(path);
+fn write_atomic(target: &Path, text: &str) -> io::Result<()> {
     let directory = target.parent().unwrap_or_else(|| Path::new("."));
-    let name = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("output");
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
-    let temporary = directory.join(format!(".{name}.rmcm-{}-{stamp}.tmp", process::id()));
-    fs::write(&temporary, text).map_err(|error| error.to_string())?;
-    fs::rename(&temporary, &target).map_err(|error| {
+    let temporary = directory.join(format!(".rmcm-{}-{stamp}.tmp", process::id()));
+    let mut file = fs::File::create_new(&temporary)?;
+    let written = file.write_all(text.as_bytes());
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&temporary, target));
+    if result.is_err() {
         let _ = fs::remove_file(&temporary);
-        error.to_string()
-    })
+    }
+    result
 }
 
 fn clean_directory(directory: &str) -> (usize, Vec<(PathBuf, String)>) {
@@ -161,13 +169,26 @@ fn clean_directory(directory: &str) -> (usize, Vec<(PathBuf, String)>) {
                 return;
             }
         };
-        let mut paths: Vec<PathBuf> = entries
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.path())
-            .collect();
-        paths.sort();
-        for path in paths {
-            if path.is_dir() {
+        let mut children = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(entry) => children.push(entry),
+                Err(error) => failures.push((directory.to_path_buf(), error.to_string())),
+            }
+        }
+        children.sort_by_key(|entry| entry.file_name());
+        for entry in children {
+            let path = entry.path();
+            let kind = match entry.file_type() {
+                Ok(kind) => kind,
+                Err(error) => {
+                    failures.push((path, error.to_string()));
+                    continue;
+                }
+            };
+            // Skip symlinks and special files so a recursive run stays under
+            // the requested directory and never reads from a pipe or device.
+            if kind.is_dir() {
                 let name = path
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -176,16 +197,18 @@ fn clean_directory(directory: &str) -> (usize, Vec<(PathBuf, String)>) {
                     continue;
                 }
                 walk(&path, cleaned, failures);
-            } else if let Some(language) = SourceLanguage::for_path(&path) {
-                let display = path.to_string_lossy().into_owned();
-                let result = read_source(&display).and_then(|source| {
+            } else if kind.is_file()
+                && let Some(language) = SourceLanguage::for_path(&path)
+            {
+                let result = (|| {
+                    let source = fs::read_to_string(&path).map_err(|error| error.to_string())?;
                     let cleaned_source = clean_source(&source, language)?;
-                    write_atomic(&display, &cleaned_source)
-                });
+                    write_atomic(&path, &cleaned_source).map_err(|error| error.to_string())
+                })();
                 match result {
                     Ok(()) => {
                         *cleaned += 1;
-                        println!("Cleaned {display}");
+                        println!("Cleaned {}", path.display());
                     }
                     Err(error) => failures.push((path, error)),
                 }
@@ -235,7 +258,7 @@ fn run(args: &[String]) -> i32 {
         options.output.clone()
     };
 
-    let source = match read_source(input) {
+    let source = match read_input(input) {
         Ok(source) => source,
         Err(error) => {
             eprintln!("rmcm: failed to process {input}: {error}");
@@ -251,7 +274,7 @@ fn run(args: &[String]) -> i32 {
     };
 
     if let Some(path) = &output_path {
-        if let Err(error) = write_atomic(path, &cleaned) {
+        if let Err(error) = write_atomic(Path::new(path), &cleaned) {
             eprintln!("rmcm: failed to write {path}: {error}");
             return 1;
         }

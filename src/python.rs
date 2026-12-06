@@ -2,6 +2,13 @@ use tree_sitter::{Node, Parser};
 
 use crate::{Edit, Replacement, parse, walk};
 
+pub(super) fn is_empty_suite(node: Node) -> bool {
+    node.kind() == "block"
+        && !node
+            .named_children(&mut node.walk())
+            .any(|child| child.kind() != "comment")
+}
+
 pub(super) fn docstring_edit(source: &str, node: Node) -> Option<Edit> {
     let body = match node.kind() {
         "module" => node,
@@ -13,8 +20,12 @@ pub(super) fn docstring_edit(source: &str, node: Node) -> Option<Edit> {
         .named_children(&mut cursor)
         .filter(|child| child.kind() != "comment");
     let first = statements.next()?;
+    let value = first.named_child(0)?;
+    // An unparenthesized tuple can start with a string, but the statement
+    // also spans its comma and any other elements.
     if first.kind() != "expression_statement"
-        || !is_string_expression(first.named_child(0)?, source)
+        || first.byte_range() != value.byte_range()
+        || !is_string_expression(value, source)
     {
         return None;
     }
