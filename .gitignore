@@ -1,2 +1,8 @@
 /__pycache__/
 flake.lock
+AGENTS.md
+skills/
+/build/
+/dist/
+/target/
+*.egg-info/
