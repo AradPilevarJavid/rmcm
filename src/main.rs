@@ -7,26 +7,27 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rmcm::{SourceLanguage, clean_source};
 
 const HELP: &str = "\
-usage: rmcm [-h] (-i INPUT | -a [DIRECTORY]) [-l {python,c,css,rust}]
+usage: rmcm [-h] (INPUT | -i INPUT | -a [DIRECTORY]) [-l {python,c,css,rust}]
             [--python] [-c] [--css] [-r] [-o OUTPUT | -O] [-p]
 
 Remove comments from source files (Python is the default).
 
 options:
   -h, --help            show this help message and exit
+  INPUT                 positional input file, same as -i INPUT ('-' for stdin)
   -i, --input INPUT     path to input file ('-' for stdin)
   -a, --all [DIRECTORY]
                         recursively remove comments from every supported file
                         under DIRECTORY (default: current directory)
   -l, --language, --lang {python,c,css,rust}
-                        source language (default: python)
-  --python              select Python (the default)
+                        source language
+  --python              select Python
   -c                    select C-style comments
   --css                 select CSS comments
   -r, --rust            select Rust comments
   -o, --output OUTPUT   path to output file
-  -O, --overwrite       overwrite input file
-  -p, --print           print output to stdout
+  -O, --overwrite       overwrite input file (default behavior)
+  -p, --print           print output to stdout (default stdin behavior)
 ";
 
 struct Options {
@@ -42,7 +43,16 @@ fn usage_error(message: &str) -> i32 {
     eprintln!("rmcm: error: {message}");
     2
 }
-
+fn unsupported_extension(input: &str) -> String {
+    match Path::new(input).extension().and_then(|ext| ext.to_str()) {
+        Some(ext) => format!(
+            "unsupported file extension: .{ext} for {input} (use -l/--language to choose one)"
+        ),
+        None => format!(
+            "cannot infer language for {input}: no file extension (use -l/--language to choose one)"
+        ),
+    }
+}
 fn parse_options(args: &[String]) -> Result<Options, String> {
     let mut options = Options {
         input: None,
@@ -54,6 +64,7 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
     };
     let mut index = 0;
     let mut target_seen = false;
+    let mut language_explicit = false;
     while index < args.len() {
         let raw_arg = args[index].as_str();
         let (arg, attached) = match raw_arg.split_once('=') {
@@ -103,11 +114,12 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                 let name = value(&mut index)?;
                 options.language = SourceLanguage::from_name(&name)
                     .ok_or_else(|| format!("unsupported language: {name}"))?;
+                language_explicit = true;
             }
-            "--python" => options.language = SourceLanguage::Python,
-            "-c" => options.language = SourceLanguage::C,
-            "--css" => options.language = SourceLanguage::Css,
-            "-r" | "--rust" => options.language = SourceLanguage::Rust,
+            "--python" => {options.language = SourceLanguage::Python; language_explicit = true;}
+            "-c" => {options.language = SourceLanguage::C; language_explicit = true;}
+            "--css" => {options.language = SourceLanguage::Css; language_explicit = true;}
+            "-r" | "--rust" => {options.language = SourceLanguage::Rust; language_explicit = true;}
             "-o" | "--output" => {
                 if options.overwrite {
                     return Err("-o/--output cannot be combined with -O".to_string());
@@ -121,16 +133,62 @@ fn parse_options(args: &[String]) -> Result<Options, String> {
                 options.overwrite = true;
             }
             "-p" | "--print" => options.print = true,
+            _ if arg == "-" || (!arg.starts_with('-') && !arg.starts_with("--")) => {
+                if target_seen {
+                    return Err(
+                        "cannot combine multiple inputs (positional, -i/--input, -a/--all)"
+                            .to_string(),
+                    );
+                }
+                target_seen = true;
+                options.input = Some(arg.to_string());
+            }
+            "--" => {
+                index += 1;
+                while index < args.len() {
+                    if target_seen {
+                        return Err("cannot combine multiple input files".to_string());
+                    }
+                    target_seen = true;
+                    options.input = Some(args[index].clone());
+                    index += 1;
+                }
+                break;
+            }
             _ => return Err(format!("unrecognized option: {arg}")),
         }
         index += 1;
     }
 
     if options.input.is_none() && options.all.is_none() {
-        return Err("one of -i/--input or -a/--all is required".to_string());
+        options.input = Some("-".to_string());
     }
     if options.all.is_some() && (options.print || options.overwrite || options.output.is_some()) {
-        return Err("-a/--all cannot be combined with -p, -O or -o".to_string());
+        return Err("-a/--all cannot be combined with -p, -o or -O".to_string());
+    }
+    if !options.print && !options.overwrite && options.output.is_none() && options.all.is_none() {
+        if options.input.as_deref() == Some("-"){
+            options.print = true;
+        }
+        else {
+        options.overwrite = true;            
+        }
+    }
+    if options.all.is_none() {
+        if let Some(input) = options.input.as_deref() && input != "-" {
+            match fs::metadata(input) {
+                Ok(metadata) if metadata.is_dir() => return Err(format!("{input} is a directory (use -a/--all to clean a directory)")),
+                Ok(metadata) if !metadata.is_file() => return Err(format!("{input} is a not a file")),
+                Ok(_) => {}
+                Err(error) => return Err(format!("cannot access input {input}: {error}")),
+            }
+        }
+        if !language_explicit && let Some(input) = options.input.as_deref() {
+            match SourceLanguage::for_path(Path::new(input)) {
+                Some(language) => options.language = language,
+                None => return Err(unsupported_extension(input)),
+            }
+        }
     }
     Ok(options)
 }
@@ -244,10 +302,7 @@ fn run(args: &[String]) -> i32 {
         return 0;
     }
 
-    let input = options.input.as_deref().unwrap_or("-");
-    if !options.print && !options.overwrite && options.output.is_none() {
-        return usage_error("select an output with -p, -O or -o {filepath}");
-    }
+    let input = options.input.as_deref().unwrap();
     if options.overwrite && input == "-" {
         return usage_error("cannot overwrite stdin");
     }

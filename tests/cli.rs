@@ -54,7 +54,7 @@ fn print_has_no_extra_blank_line() {
 
 #[test]
 fn reads_from_stdin() {
-    let output = run_stdin(&["-i", "-", "-p"], "# c\nx = 1\n");
+    let output = run_stdin(&["-i", "-", "-p", "-l", "python"], "# c\nx = 1\n");
     assert!(output.status.success());
     assert_eq!(String::from_utf8_lossy(&output.stdout), "x = 1\n");
 }
@@ -268,14 +268,19 @@ fn overwrite_replaces_the_input_file() {
 }
 
 #[test]
-fn requires_an_output_selection() {
+fn file_input_defaults_to_overwrite() {
     let directory = TempDir::new();
-    let path = directory.file("input.py", "x = 1\n");
-    let output = rmcm()
-        .args(["-i", path.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(2));
+    let path = directory.file("input.py", "# remove\nx = 1\n");
+    let output = rmcm().args(["-i", path.to_str().unwrap()]).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "x = 1\n");
+}
+
+#[test]
+fn stdin_defaults_to_print() {
+    let output = run_stdin(&["-i", "-", "-l", "python"], "# c\nx = 1\n");
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "x = 1\n");
 }
 
 #[test]
@@ -295,4 +300,102 @@ fn reports_invalid_python_without_writing() {
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("invalid syntax"));
     assert!(!output_path.exists());
+}
+#[test]
+fn positional_input_is_treated_as_i() {
+    let directory = TempDir::new();
+    let path = directory.file("input.py", "# remove\nx = 1\n");
+    // no -i, no -O — positional + default overwrite
+    let output = rmcm().arg(&path).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "x = 1\n");
+}
+
+#[test]
+fn double_dash_treats_following_token_as_positional() {
+    let directory = TempDir::new();
+    let path = directory.file("-weird.py", "# remove\nx = 1\n");
+    let output = rmcm()
+        .current_dir(directory.path())
+        .args(["--", "-weird.py"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "x = 1\n");
+}
+
+#[test]
+fn language_inferred_from_extension() {
+    let directory = TempDir::new();
+    let path = directory.file(
+        "input.rs",
+        "fn main() { let s = r#\"/* keep */\"#; // remove\n}\n",
+    );
+    let output = rmcm().arg(&path).output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        "fn main() { let s = r#\"/* keep */\"#;          \n}\n",
+    );
+}
+
+#[test]
+fn explicit_language_beats_extension() {
+    let directory = TempDir::new();
+    let path = directory.file("input.txt", "# remove\nx = 1\n");
+    let output = rmcm()
+        .args(["-l", "python", "-i", path.to_str().unwrap(), "-O"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "x = 1\n");
+}
+
+#[test]
+fn unsupported_extension_errors_when_language_not_chosen() {
+    let directory = TempDir::new();
+    let path = directory.file("notes.txt", "# keep\n");
+    let output = rmcm()
+        .args(["-i", path.to_str().unwrap(), "-O"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(".txt"), "stderr: {stderr}");
+    assert!(stderr.contains("language"), "stderr: {stderr}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "# keep\n");
+}
+
+#[test]
+fn missing_input_errors() {
+    let directory = TempDir::new();
+    let path = directory.path().join("nope.py");
+    let output = rmcm().args(["-i", path.to_str().unwrap(), "-O"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("nope.py"));
+}
+
+#[test]
+fn directory_input_is_rejected_with_hint() {
+    let directory = TempDir::new();
+    let top = directory.file("top.py", "# remove\nx = 1\n");
+    let nested = directory.file("pkg/lib.c", "int v; // remove\n");
+    let output = rmcm().arg(directory.path()).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("is a directory"), "stderr: {stderr}");
+    assert!(stderr.contains("-a/--all"), "stderr: {stderr}");
+    // Nothing must be written.
+    assert_eq!(fs::read_to_string(&top).unwrap(), "# remove\nx = 1\n");
+    assert_eq!(fs::read_to_string(&nested).unwrap(), "int v; // remove\n");
+}
+#[test]
+fn input_flag_also_rejects_directories() {
+    let directory = TempDir::new();
+    let output = rmcm()
+        .args(["-i", directory.path().to_str().unwrap(), "-O"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("is a directory"));
 }

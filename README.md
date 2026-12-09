@@ -2,9 +2,9 @@
 
 `rmcm` removes comments from Python, C, CSS, and Rust source files. It uses
 Tree-sitter to identify comments without touching comment-like text inside
-strings. Python is the default and its docstrings are removed as well. For C,
+strings. For C,
 CSS, and Rust, comment removal preserves newlines and leaves whitespace between
-surrounding code tokens.
+surrounding code tokens. For Python, docstrings are removed as well.
 
 Input must be UTF-8. Convert files in other encodings before running rmcm.
 
@@ -41,40 +41,38 @@ nix run . -- --help
 Run `rmcm --help` for the options supported by the installed command:
 
 ```text
-usage: rmcm [-h] (-i INPUT | -a [DIRECTORY]) [-l {python,c,css,rust}]
+usage: rmcm [-h] (INPUT | -i INPUT | -a [DIRECTORY]) [-l {python,c,css,rust}]
             [--python] [-c] [--css] [-r] [-o OUTPUT | -O] [-p]
 
 Remove comments from source files (Python is the default).
 
 options:
   -h, --help            show this help message and exit
+  INPUT                 positional input file, same as -i INPUT ('-' for stdin)
   -i, --input INPUT     path to input file ('-' for stdin)
   -a, --all [DIRECTORY]
                         recursively remove comments from every supported file
                         under DIRECTORY (default: current directory)
   -l, --language, --lang {python,c,css,rust}
-                        source language (default: python)
-  --python              select Python (the default)
+                        source language
+  --python              select Python
   -c                    select C-style comments
   --css                 select CSS comments
   -r, --rust            select Rust comments
   -o, --output OUTPUT   path to output file
-  -O, --overwrite       overwrite input file
-  -p, --print           print output to stdout
+  -O, --overwrite       overwrite input file (default behavior)
+  -p, --print           print output to stdout (default stdin behavior)
 ```
 
-Python is selected by default. Use `--python` or `--lang python` to state it
-explicitly. `-p` retains its existing meaning: print the cleaned source to
-standard output.
 
 ## Commands
 
-Select a target with either `-i PATH` / `--input PATH` or `-a [DIRECTORY]` /
+Select a target with either the first positional argument, `-i PATH` / `--input PATH` or `-a [DIRECTORY]` /
 `--all [DIRECTORY]`.
 
 ### Single files
 
-Set the source language with one of:
+When reading from files, language is inferred from the file extension. Explicitly set the source language with one of:
 
 - `--python` or `--lang python` for Python (the default). Removes Python
   comments and module, class, and function docstrings.
@@ -88,7 +86,7 @@ Set the source language with one of:
 The C selector handles standard C lexical strings and character literals; it
 does not claim C++-specific syntax. Comments are removed where Tree-sitter
 recognizes them: some comments in C macro bodies or on CSS lines containing
-`//` can be left in place. In all modes, `-i -` reads source from standard input.
+`//` can be left in place. In all modes, `-i -` or giving no input reads source from standard input.
 
 ### Whole directories
 
@@ -99,23 +97,15 @@ and `.rs` as Rust. Other files are left untouched, as are hidden directories
 and `__pycache__`/`node_modules`. Symlinks are skipped. Failed files are
 reported and left as they were; the command exits nonzero if any file failed.
 
-```sh
-# Clean every supported file under the current directory
-rmcm -a
-
-# Clean a project subtree
-rmcm -a src
-```
-
 ### Output
 
 Choose where the result goes:
 
 - `-o PATH` / `--output PATH` writes to a separate file atomically.
 - `-O` / `--overwrite` replaces the input file. This cannot be used with
-  standard input.
+  standard input. (default for files)
 - `-p` / `--print` prints the result to standard output. It can be combined
-  with either file destination; by itself it is enough to select an output.
+  with either file destination; by itself it is enough to select an output. (default for standard output)
 
 `-o` and `-O` are mutually exclusive. These options apply to `-i` only and are
 rejected with `-a`, which always writes in place. File output prints a status
@@ -124,30 +114,29 @@ exit status.
 
 Examples:
 
-```sh
-# Python is the default; write cleaned source separately
+```bash
+# Quick usage
+rmcm code.py
+rmcm code.c
+rmcm code.rs
+rmcm code.css
+
+# Write cleaned source to a separate file
 rmcm -i input.py -o output.py
 
-# Select Python explicitly (the -p option below means print)
-rmcm --python -i input.py -p
-
-# Remove C comments as requested
-rmcm -c -i input.c -o output.c
-
-# Remove CSS comments in place
-rmcm --css -i styles.css -O
-
-# Remove Rust comments while preserving Rust literals
-rmcm --rust -i src/main.rs -o /tmp/main.cleaned.rs
+# Select the language explicitly
+rmcm --rust input.txt
 
 # Read Python source from a pipe and print the result
-cat input.py | rmcm -i - -p
+cat input.py | rmcm -l python
+
+# Clean every supported file under the current directory
+rmcm -a
+
+# Clean a project subtree
+rmcm -a src
 ```
 
 ## Development
 
 Run the Rust unit and command-line tests with `cargo test --locked`.
-
-## License
-
-MIT. See [LICENSE](LICENSE).
